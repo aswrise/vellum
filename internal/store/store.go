@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -25,8 +27,18 @@ const starterContent = `# Scratchpad
 `
 
 type Store struct {
-	Dir string
-	mu  sync.Mutex
+	Dir         string
+	mu          sync.Mutex
+	commitCount atomic.Uint64
+}
+
+type Snapshot struct {
+	Hash      string    `json:"hash"`
+	ShortHash string    `json:"short_hash"`
+	Timestamp time.Time `json:"timestamp"`
+	Message   string    `json:"message"`
+	Added     int       `json:"added"`
+	Deleted   int       `json:"deleted"`
 }
 
 type Task struct {
@@ -501,8 +513,139 @@ func (s *Store) GitCommit(msg string) error {
 		if out, err := commitCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("git commit: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
+		if s.commitCount.Add(1)%40 == 0 {
+			go func(dir string) {
+				gc := exec.Command("git", "gc", "--auto", "--quiet")
+				gc.Dir = dir
+				_ = gc.Run()
+			}(s.Dir)
+		}
 		return nil
 	})
+}
+
+var gitHashRe = regexp.MustCompile(`^[0-9a-fA-F]{4,40}$`)
+
+// WriteWithGuard writes content atomically, committing the existing on-disk version first
+// if the update deletes a large chunk (>= 80 runes and >= 30% of the previous note).
+func (s *Store) WriteWithGuard(name, content string) (bool, error) {
+	guarded := false
+	clean := SanitizeName(name)
+	if oldData, err := os.ReadFile(s.NotePath(clean)); err == nil {
+		oldRunes := utf8.RuneCount(oldData)
+		newRunes := utf8.RuneCountInString(content)
+		removed := oldRunes - newRunes
+		if oldRunes >= 80 && removed >= 80 && float64(removed)/float64(oldRunes) >= 0.30 {
+			if err := s.GitCommit("guard: before large delete in " + clean); err == nil {
+				guarded = true
+			}
+		}
+	}
+	return guarded, s.Write(clean, content)
+}
+
+// ListNoteSnapshots returns reverse-chronological Git snapshots for a single note,
+// following renames, with per-commit added/deleted line counts.
+func (s *Store) ListNoteSnapshots(name string, limit int) ([]Snapshot, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	clean := SanitizeName(name)
+	rel := clean + ".md"
+	cmd := exec.Command("git", "log", fmt.Sprintf("-n%d", limit), "--follow", "--numstat",
+		"--format=COMMIT\x1f%H\x1f%h\x1f%ct\x1f%s", "--", rel)
+	cmd.Dir = s.Dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("git log snapshots: %s", strings.TrimSpace(string(out)))
+	}
+
+	var snaps []Snapshot
+	var cur *Snapshot
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "COMMIT\x1f") {
+			parts := strings.SplitN(line, "\x1f", 5)
+			if len(parts) < 5 {
+				continue
+			}
+			sec, _ := strconv.ParseInt(parts[3], 10, 64)
+			snaps = append(snaps, Snapshot{
+				Hash:      parts[1],
+				ShortHash: parts[2],
+				Timestamp: time.Unix(sec, 0),
+				Message:   parts[4],
+			})
+			cur = &snaps[len(snaps)-1]
+			continue
+		}
+		if cur != nil && line != "" {
+			fields := strings.Split(line, "\t")
+			if len(fields) >= 3 {
+				if a, err := strconv.Atoi(fields[0]); err == nil {
+					cur.Added += a
+				}
+				if d, err := strconv.Atoi(fields[1]); err == nil {
+					cur.Deleted += d
+				}
+			}
+		}
+	}
+	return snaps, nil
+}
+
+// ReadNoteSnapshot returns the full markdown content of a note at a specific Git commit hash.
+func (s *Store) ReadNoteSnapshot(name, hash string) (string, error) {
+	hash = strings.TrimSpace(hash)
+	if !gitHashRe.MatchString(hash) {
+		return "", fmt.Errorf("invalid snapshot hash %q", hash)
+	}
+	clean := SanitizeName(name)
+	rel := clean + ".md"
+
+	cmd := exec.Command("git", "show", hash+":"+rel)
+	cmd.Dir = s.Dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), nil
+	}
+	// Fallback for commits prior to a rename: find the .md path touched in that commit.
+	pathCmd := exec.Command("git", "log", "-1", "--follow", "--name-only", "--format=", hash, "--", rel)
+	pathCmd.Dir = s.Dir
+	pOut, pErr := pathCmd.Output()
+	if pErr == nil {
+		for _, p := range strings.Split(strings.TrimSpace(string(pOut)), "\n") {
+			p = strings.TrimSpace(p)
+			if strings.HasSuffix(p, ".md") {
+				cmd2 := exec.Command("git", "show", hash+":"+p)
+				cmd2.Dir = s.Dir
+				if out2, err2 := cmd2.CombinedOutput(); err2 == nil {
+					return string(out2), nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("snapshot %s not found for %s: %s", hash, clean, strings.TrimSpace(string(out)))
+}
+
+// RollbackNote restores a note to the content at hash, committing the current state first
+// so the rollback itself is always reversible.
+func (s *Store) RollbackNote(name, hash string) (string, error) {
+	clean := SanitizeName(name)
+	content, err := s.ReadNoteSnapshot(clean, hash)
+	if err != nil {
+		return "", err
+	}
+	_ = s.GitCommit("before rollback: " + clean)
+	if err := s.Write(clean, content); err != nil {
+		return "", err
+	}
+	short := hash
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	_ = s.GitCommit(fmt.Sprintf("rollback: %s to %s", clean, short))
+	return content, nil
 }
 
 func (s *Store) GitLog(limit int) (string, error) {

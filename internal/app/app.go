@@ -76,6 +76,11 @@ type scratchApp struct {
 	selTimer         *time.Timer
 	selLinkInput     string
 	recentSwatch     recentSwatch
+	historyOpen      bool
+	historyItems     []store.Snapshot
+	historyIdx       int
+	historyPreview   string
+	historyCopied    bool
 	saveTimer        *time.Timer
 	gitTimer       *time.Timer
 	watcher        *fsnotify.Watcher
@@ -595,13 +600,14 @@ func (a *scratchApp) render(c *ui.Context) {
 
 			a.renderFooter(c, pal, capsuleBg, capsuleShadow, charCount, doneTasks, totalTasks)
 			a.renderSlashOverlay(c, pal, slash, edRect)
-			if !switcherOpen && !slash.Active && !renamingTitle {
+			if !switcherOpen && !a.historyOpen && !slash.Active && !renamingTitle {
 				a.renderSelectionMenuOverlay(c, pal, edRect)
 			}
 		})
 
 	a.renderToolbarPopupOverlay(c, pal)
 	a.renderSwitcherOverlay(c, pal)
+	a.renderHistoryOverlay(c, pal)
 }
 
 func paintRaycastMarkers(p *ui.Painter, r ui.Rect, doc *richtext.Document, txt richtext.Text, pal palette, fontSize, lineHeight float32) {
@@ -802,7 +808,14 @@ func (a *scratchApp) handleShortcuts(c *ui.Context) {
 	c.OnWindowShortcut(mod|ui.Shift, ui.Key0, func() {
 		a.setFontSize(store.DefaultFontSize)
 	})
-	if switcherOpen {
+	c.OnWindowShortcut(mod|ui.Shift, ui.KeyH, func() {
+		if a.historyOpen {
+			a.closeHistoryModal()
+		} else {
+			a.openHistoryModal()
+		}
+	})
+	if switcherOpen || a.historyOpen {
 		return
 	}
 	c.OnWindowShortcut(mod, ui.KeyN, func() {
@@ -985,6 +998,14 @@ func (a *scratchApp) setupMenu() {
 						a.toggleSwitcher()
 					},
 				},
+				{
+					Label:       "历史快照…",
+					Accelerator: "CmdOrCtrl+Shift+H",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.showAndFocus()
+						a.openHistoryModal()
+					},
+				},
 				mygo.Separator(),
 				{
 					Label:       "隐藏窗口",
@@ -1025,6 +1046,13 @@ func (a *scratchApp) setupTray() {
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.showAndFocus()
 				a.createQuickNote()
+			},
+		},
+		{
+			Label: "历史快照…",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.showAndFocus()
+				a.openHistoryModal()
 			},
 		},
 		mygo.Separator(),
@@ -1319,7 +1347,7 @@ func (a *scratchApp) saveActive(scheduledNote string, scheduledGen uint64) {
 	hash := store.HashContent(content)
 	a.mu.Unlock()
 
-	if err := a.store.Write(note, content); err != nil {
+	if _, err := a.store.WriteWithGuard(note, content); err != nil {
 		return
 	}
 
@@ -1363,7 +1391,7 @@ func (a *scratchApp) flushNow(reason string) error {
 	a.mu.Unlock()
 
 	if dirty {
-		if err := a.store.Write(note, content); err != nil {
+		if _, err := a.store.WriteWithGuard(note, content); err != nil {
 			return err
 		}
 		a.mu.Lock()

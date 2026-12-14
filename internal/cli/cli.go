@@ -232,6 +232,33 @@ func Run(s *store.Store, args []string) error {
 		fmt.Printf("restored: %s\n", s.NotePath(name))
 		return nil
 
+	case "snapshots":
+		note := pickNote(rest, 0)
+		limit := 30
+		if len(rest) > 1 {
+			if parsed, err := strconv.Atoi(rest[1]); err == nil && parsed > 0 {
+				limit = parsed
+			}
+		}
+		snaps, err := s.ListNoteSnapshots(note, limit)
+		if err != nil {
+			return err
+		}
+		for _, sn := range snaps {
+			fmt.Printf("%s  %s  +%d/-%d  %s\n", sn.ShortHash, sn.Timestamp.Format("2006-01-02 15:04"), sn.Added, sn.Deleted, sn.Message)
+		}
+		return nil
+
+	case "rollback":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: scratchpad rollback <note> <hash>")
+		}
+		if _, err := s.RollbackNote(rest[0], rest[1]); err != nil {
+			return err
+		}
+		fmt.Printf("rolled back %s to %s\n", store.SanitizeName(rest[0]), rest[1])
+		return nil
+
 	case "history", "log":
 		n := 15
 		if len(rest) > 0 {
@@ -296,6 +323,8 @@ Usage:
   scratchpad undone [-n note] <idx>  Uncheck task #index
   scratchpad clear-done [-n note]    Remove completed tasks
   scratchpad restore <name>          Restore a deleted note from Git history
+  scratchpad snapshots [note] [n]    List Git snapshots for a note
+  scratchpad rollback <note> <hash>  Roll back a note to a snapshot hash
   scratchpad history [n]             Show git snapshot log
   scratchpad path [note]             Print local .md file path
   scratchpad mcp                     Start stdio MCP server

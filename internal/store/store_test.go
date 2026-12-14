@@ -188,3 +188,54 @@ func TestRenameNotePreservesContentAndPin(t *testing.T) {
 		t.Fatalf("expected collision error when renaming onto existing note")
 	}
 }
+
+func TestSnapshots_ListReadRollback_AndPreDeleteGuard(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	longText := "# 重要记录\n\n" + strings.Repeat("这是一段绝对不能误删的重要工作笔记内容。\n", 10)
+	if err := s.Write(DefaultNote, longText); err != nil {
+		t.Fatalf("Write v1: %v", err)
+	}
+	// Simulate accidental large deletion BEFORE the 5s gitTimer ever fires!
+	guarded, err := s.WriteWithGuard(DefaultNote, "oops\n")
+	if err != nil {
+		t.Fatalf("WriteWithGuard: %v", err)
+	}
+	if !guarded {
+		t.Fatalf("expected WriteWithGuard to trigger pre-delete snapshot")
+	}
+	if err := s.GitCommit("autosave: inbox"); err != nil {
+		t.Fatalf("GitCommit after wipe: %v", err)
+	}
+
+	snaps, err := s.ListNoteSnapshots(DefaultNote, 20)
+	if err != nil {
+		t.Fatalf("ListNoteSnapshots: %v", err)
+	}
+	var guardSnap *Snapshot
+	for i := range snaps {
+		if strings.HasPrefix(snaps[i].Message, "guard:") {
+			guardSnap = &snaps[i]
+			break
+		}
+	}
+	if guardSnap == nil {
+		t.Fatalf("expected guard snapshot in history, got %+v", snaps)
+	}
+	gotOld, err := s.ReadNoteSnapshot(DefaultNote, guardSnap.Hash)
+	if err != nil || gotOld != longText {
+		t.Fatalf("ReadNoteSnapshot mismatch: err=%v len=%d want=%d", err, len(gotOld), len(longText))
+	}
+
+	// Roll back to the guarded snapshot and verify it is restored
+	restored, err := s.RollbackNote(DefaultNote, guardSnap.Hash)
+	if err != nil || restored != longText {
+		t.Fatalf("RollbackNote failed: err=%v", err)
+	}
+	onDisk, _ := s.Read(DefaultNote)
+	if onDisk != longText {
+		t.Fatalf("disk content not restored after rollback")
+	}
+}

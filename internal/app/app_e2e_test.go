@@ -426,3 +426,43 @@ func TestE2E_PasteIntoBulletPreservesListStyle(t *testing.T) {
 		}
 	}
 }
+
+func TestE2E_HistorySnapshotModal_AndRollback(t *testing.T) {
+	a := newTestApp(t)
+	v1 := "第一版完整重要内容\n\n" + strings.Repeat("保留这段重要笔记。\n", 10)
+	if err := a.store.Write(store.DefaultNote, v1); err != nil {
+		t.Fatalf("Write v1: %v", err)
+	}
+	_ = a.store.GitCommit("autosave: inbox")
+
+	// Simulate accidental wipe saved to disk
+	if _, err := a.store.WriteWithGuard(store.DefaultNote, "误删后残留\n"); err != nil {
+		t.Fatalf("WriteWithGuard: %v", err)
+	}
+	_ = a.store.GitCommit("autosave: inbox")
+	a.doc.SetText(a.parseMarkdownWithAssets("误删后残留\n"))
+
+	a.openHistoryModal()
+	if !a.historyOpen || len(a.historyItems) < 2 {
+		t.Fatalf("expected history modal open with >= 2 snapshots, got open=%v items=%d", a.historyOpen, len(a.historyItems))
+	}
+
+	// Select the older v1 snapshot (index 1) and render headless to verify zero layout/paint errors
+	a.selectHistoryIdx(1)
+	if !strings.Contains(a.historyPreview, "第一版完整重要内容") {
+		t.Fatalf("expected preview of v1 snapshot, got %q", a.historyPreview)
+	}
+	img := ui.Render(a.render, 480, 560, 2)
+	if img == nil || img.Bounds().Dx() == 0 {
+		t.Fatalf("history modal failed headless render")
+	}
+
+	// Restore selected snapshot and verify editor + disk recovered
+	a.restoreSelectedSnapshot()
+	if a.historyOpen || a.historyItems != nil || a.historyPreview != "" {
+		t.Fatalf("history modal should close and release memory after restore")
+	}
+	if !strings.Contains(a.doc.Text().PlainText(), "第一版完整重要内容") {
+		t.Fatalf("editor content not restored after rollback: %q", a.doc.Text().PlainText())
+	}
+}
