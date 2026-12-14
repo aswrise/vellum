@@ -898,7 +898,7 @@ func (a *scratchApp) toggleVisibility() {
 	if a.win == nil {
 		return
 	}
-	if a.win.IsVisible() && a.win.IsFocused() {
+	if a.win.IsVisible() {
 		a.hideWindow()
 	} else {
 		a.showAndFocus()
